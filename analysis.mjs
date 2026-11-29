@@ -107,15 +107,15 @@ export function frameMetrics(lm) {
 
 export const EXERCISES = {
   squat: {
-    primary: 'kneeAngle', topThr: 155, botThr: 118, minRepSec: 0.6,
+    primary: 'kneeAngle', topThr: 155, botThr: 118, minRepSec: 0.9,
     barPoint: 'shoulder', // bar sits on the traps
   },
   bench: {
-    primary: 'elbowAngle', topThr: 150, botThr: 118, minRepSec: 0.5,
+    primary: 'elbowAngle', topThr: 150, botThr: 118, minRepSec: 0.8,
     barPoint: 'wrist', // bar is in the hands
   },
   deadlift: {
-    primary: 'hipAngle', topThr: 160, botThr: 115, minRepSec: 0.6,
+    primary: 'hipAngle', topThr: 160, botThr: 115, minRepSec: 0.9,
     barPoint: 'wrist', // bar is in the hands
   },
 };
@@ -124,28 +124,46 @@ export const EXERCISES = {
 // A rep = primary angle drops below botThr, then rises back above topThr.
 // repStart is the last time the angle was above topThr before the descent,
 // so eccSec measures the FULL lowering phase (not just from the threshold).
+//
+// Jitter hardening (2026-11-27): on the user's real 46 s bench video the
+// counter read 21 reps for ~12-14 real ones. Pose jitter (far-side arm
+// occlusion, lockout shake) makes single frames spike across a threshold,
+// so a crossing now has to be SUSTAINED for 2 consecutive frames before
+// the state flips, and minRepSec was raised (bench 0.5->0.8 s,
+// squat/deadlift 0.6->0.9 s; real reps run ~1.5-3 s, demo reps ~2.3 s).
+// A one-frame spike can no longer start or finish a rep.
 export function segmentReps(series, cfg) {
   // series: [{ t, v }] sorted by t, v = smoothed primary angle
+  const SUSTAIN = 2; // consecutive frames needed to cross a threshold
   const reps = [];
   let state = 'up';
   let lastTopT = null;
   let repStart = null, repMin = Infinity, repMinT = null;
+  let belowCount = 0, aboveCount = 0;
   for (const p of series) {
-    if (!Number.isFinite(p.v)) continue;
+    if (!Number.isFinite(p.v)) { belowCount = 0; aboveCount = 0; continue; }
     if (state === 'up') {
-      if (p.v > cfg.topThr) lastTopT = p.t;
+      if (p.v > cfg.topThr) { lastTopT = p.t; aboveCount++; } else aboveCount = 0;
       if (p.v < cfg.botThr) {
-        state = 'down'; repStart = lastTopT ?? p.t; repMin = p.v; repMinT = p.t;
-      }
+        belowCount++;
+        if (belowCount >= SUSTAIN) {
+          state = 'down'; repStart = lastTopT ?? p.t; repMin = p.v; repMinT = p.t;
+          belowCount = 0; aboveCount = 0;
+        }
+      } else belowCount = 0;
     } else if (state === 'down') {
       if (p.v < repMin) { repMin = p.v; repMinT = p.t; }
       if (p.v > cfg.topThr) {
-        const dur = p.t - repStart;
-        if (dur >= cfg.minRepSec) {
-          reps.push({ startT: repStart, bottomT: repMinT, endT: p.t, minAngle: repMin, eccSec: repMinT - repStart, conSec: p.t - repMinT });
+        aboveCount++;
+        if (aboveCount >= SUSTAIN) {
+          const dur = p.t - repStart;
+          if (dur >= cfg.minRepSec) {
+            reps.push({ startT: repStart, bottomT: repMinT, endT: p.t, minAngle: repMin, eccSec: repMinT - repStart, conSec: p.t - repMinT });
+          }
+          state = 'up'; repStart = null; lastTopT = p.t;
+          aboveCount = 0; belowCount = 0;
         }
-        state = 'up'; repStart = null;
-      }
+      } else aboveCount = 0;
     }
   }
   return reps;
@@ -170,7 +188,10 @@ export function analyzeFrames(frames, exercise) {
   rows.forEach((r) => { r.m.bar = cfg.barPoint === 'shoulder' ? r.m.sh : r.m.wr; });
 
   const torsoLen = percentile(rows.map((r) => r.m.torsoLen).filter(Number.isFinite).sort((a, b) => a - b), 50) || 0.2;
-  const primarySeries = rows.map((r) => ({ t: r.t, v: r.m[cfg.primary] }));
+  // Segmentation gets a wider smoothing window (5) than the per-frame
+  // metrics (3): rep counting is where pose jitter does its damage.
+  const primarySm = movingAverage(rows.map((r) => r.m[cfg.primary]), 5);
+  const primarySeries = rows.map((r, i) => ({ t: r.t, v: primarySm[i] }));
   const reps = segmentReps(primarySeries, cfg);
 
   // Bar path over the whole set.
@@ -186,7 +207,13 @@ export function analyzeFrames(frames, exercise) {
     return best ? best.m.bar : null;
   };
   let driftX = 0;
-  for (const rep of reps) {
+  // The first rep's start lockout can still carry the unrack: the bar
+  // travels from the rack to over the chest before the first descent,
+  // which skewed the drift number on the user's real bench video.
+  // With 3+ reps, measure drift from the second rep on; with fewer,
+  // keep every rep (demo sets have 2).
+  const driftReps = reps.length >= 3 ? reps.slice(1) : reps;
+  for (const rep of driftReps) {
     const b0 = barAt(rep.startT), b1 = barAt(rep.endT);
     if (b0 && b1) driftX = Math.max(driftX, Math.abs(b1.x - b0.x) / torsoLen * 100);
   }

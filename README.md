@@ -104,6 +104,9 @@ deliberate flaw so the feedback is visible:
 # analysis pipeline on the demo data (Node, no browser needed)
 node test-analysis.mjs
 
+# rep-segmentation jitter regression test (synthetic noisy angle series)
+node test-rep-jitter.mjs
+
 # full app in headless Chromium via CDP (screenshots + unit test)
 # 1. start a server, 2. launch Chromium with --remote-debugging-port=9222
 #    and --allow-file-access-from-files, 3. run:
